@@ -46,7 +46,7 @@
 
 - Passing information from stub to the syscall hook.
     
-    After we enters the syscall hook, we need to know how to make the syscall and return to where we came from. Since we need to return to the stub, this means we need to know the address of the stub. This is most easily done by using a `blr` instruction from the stub when jumping to the syscall hook. This overwrite the `x30` register so that’s one of the registers we need to save in the stub. In order to help with unwinding and since the stub won’t have unwind info, we should pass the address of the real callsite to the syscall hook as well. We can do this by simply store the address in the stub and have the syscall hook code load from there. The syscall hook code would just need to know to skip ahead when actually returning.
+    After we enters the syscall hook, we need to know how to make the syscall and return to where we came from. Since we need to return to the stub, this means we need to know the address of the stub. This is most easily done by using a `blr` instruction from the stub when jumping to the syscall hook. This overwrite the `x30` register so that’s one of the registers we need to save (to memory) in the stub. In order to help with unwinding and since the stub won’t have unwind info, we should pass the address of the real callsite to the syscall hook as well. We can do this by simply store the address in the stub and have the syscall hook code load from there. The syscall hook code would just need to know to skip ahead when actually returning. To make the control flow looks more like normal code, we'll store the return address with an offset, past the end of all the instructions in the stub.
     
 - Full stub code
     
@@ -60,7 +60,6 @@
         movk    x30, #:abs_g1_nc:_syscall_hook_trampoline
         movk    x30, #:abs_g0_nc:_syscall_hook_trampoline // Might be shorter depending on the address
         blr     x30
-        .long <syscall return address>
         // we return from syscall hook to here
         ldp     x15, x30, [x15]
     .Lreturn:
@@ -68,11 +67,12 @@
     .Lnosys:
         mov     x0, -ENOSYS // or `svc 0` if we want to support that.
         b       .Lreturn
+        .long <syscall return address>
     ```
     
     We save `x15` in addition to `x30` since it’s much easier if we have two registers to play with. Since `x15` is a scratch register, hopefully it matters less if the debugger can’t restore it in unwinding. (We’ll have valid unwind info for it so this shouldn’t matter much.)
     
-    Update: it turns out that at least the RR test does rely on invalid syscall still triggering an event (which they won’t if we simply returned ENOSYS from userspace) so we need to do a syscall from within the stub and add a check in the patching code to avoid patching this syscall again.
+    Update: it turns out that at least the RR test does rely on invalid syscall still triggering an event (which they won’t if we simply returned ENOSYS from userspace) so we need to do a syscall from within the stub with a check in the patching code to avoid patching this syscall again.
     
 - IP range checking that involves the runtime stub
     
@@ -81,7 +81,9 @@
     1. Check to make sure if we can deliver a signal
         
         The code also make assumption that if we are in the stub (more like syscallbuf) code, we’ll exit through `_syscallbuf_final_exit_instruction` so that we can catch it by setting a breakpoint there. Therefore, we have to skip the first two instructions (`x8` range check) and the last four instructions (return stub and the fallback syscall handling) in the check. We could maybe change the `_syscallbuf_final_exit_instruction` handling to look for the the addresses in the stubs instead but that’s a bit unnecessary...
-        
+
+        Since we are returning through the stub epilogue and the code there uses the thread local memory, we need to avoid delivering signal before the stub finish using the thread local memory. Otherwise, the user signal handler might clobber it causing us to restore the registers to the wrong content. The only instruction we need to be careful of here is the `ldp` on the return path. It is past the normal syscall hook exit breakpoint so we have to deal with it slightly differently. For now we can simply check and add a breakpoint on the exit of the stub and manually do the return from stub when we hit that breakpoint.
+
     2. Check to make sure if we should patch the syscall.
         
         This should include the full stub range.
@@ -97,6 +99,7 @@
     Once we enter the syscall hook, we need to change how the registers are saved and restore `x8`. Changing the register saving address to a fixed one means that we don’t need to waste a register remembering that address anymore. We also want to restore `x8` since we’ll be done using this trick and we want to enter the syscall with the right syscall number. This would also prepare us in case we got here with a `clone` call and we want to bail out early.
     
     ```asm
+        bti     c // BTI compatible
         mov     x15, preload_thread_locals
         // Stash away x30 so that we can have two registers to use again
         // we can't use stub_scratch_2 since we might overwrite the data there
@@ -132,7 +135,6 @@
         // Use x15 to remember the return address since we are only copying
         // the first two elements of stub_scratch_2 for the child.
         ldr     x15, [x15, stub_scratch_1 - preload_thread_locals]
-        add     x15, x15, 8 // actual return address
         mov     x30, 0x70000000 // RR_PAGE_SYSCALL_TRACED
         blr     x30
         // stub_scratch_2 content is maintained by rr
@@ -181,8 +183,6 @@
         mov     x15, preload_thread_locals
         // load runtime stub address
         ldr     x30, [x15, stub_scratch_1 - preload_thread_locals]
-        // compute stub return address
-        add     x30, x30, 8
         // save stub return address
         str     x30, [sp]
         // load syscall return address
@@ -224,3 +224,5 @@
     _syscallbuf_final_exit_instruction:
         ret
     ```
+
+The manual unwind info for the syscall hook is left as an exercise to the reader (see the actual implementation for the answer).
